@@ -23,9 +23,10 @@ Replace -k mte with -k urma to select URMA, or omit it to run both transports.
 """
 import os
 import sys
+import weakref
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-from kernel_test_utils import init_shmem
+from kernel_test_utils import finalize_shmem_and_release, init_shmem
 
 import pytest
 import torch
@@ -33,13 +34,15 @@ import torch.distributed as dist
 import torch_npu
 
 from npu_patch._device import local_device_index
-from npu_patch import ShmemRuntime
+from npu_patch import Buffer, ShmemRuntime
 from npu_patch.buffer_c import (
     create_sym_tensor_from_ptr,
+    create_vmm_physical,
     map_to_sym_ptr,
     reset_symmetric_descriptors,
 )
 from npu_patch.launchers import launch_prefetch_from_ptrs
+from npu_patch.planning import allocate_planning_outputs
 # Reuse the GET variant verbatim: same cases, same chunk layout, same per-expert
 # payload generator and the same transport toggles.
 from test_buffer_prefetch import (
@@ -195,3 +198,57 @@ def test_buffer_prefetch_push(dist_env, case, use_udma):
     if R not in (2, 8):
         pytest.skip("pointer PUSH recipe requires EP2 or EP8")
     run_case(rank, local_rank, R, case, use_udma)
+
+
+@pytest.mark.parametrize("use_udma", [True, False], ids=["urma", "mte"])
+def test_dynamic_weight_prefetch_reuses_device_table(dist_env, use_udma):
+    rank, local_rank, world = dist_env
+    if world not in (2, 8):
+        pytest.skip("pointer PUSH recipe requires EP2 or EP8")
+
+    _configure_udma_env(use_udma)
+    local_experts, width = 7, 128
+    device = torch.device(f"npu:{local_device_index(local_rank)}")
+    buffer = Buffer(S=16, H=width, K=1, E=world * local_experts, B=local_experts,
+                    num_ep_ranks=world, group=dist.group.WORLD, explicitly_destroy=True,
+                    use_udma=use_udma)
+    slots, _, _ = create_vmm_physical([local_experts, width, width], torch.bfloat16, device.index)
+
+    try:
+        init_shmem(group=dist.group.WORLD, enable_udma=use_udma, qp_count=2 if use_udma else 0)
+        binding = buffer.prepare_weight_prefetch_binding(slots)
+        table_addr = binding.expert_ptrs.data_ptr()
+
+        def make_plan(first, last):
+            plan, _ = allocate_planning_outputs(buffer._require_ctx())
+            ids = [[(dest + 1) % world * local_experts + i if first <= i < last else -1
+                    for i in range(local_experts)] for dest in range(world)]
+            plan.experts_to_copy.copy_(torch.tensor(ids, device=device, dtype=torch.int32))
+            return plan
+
+        def weights_for(owner, offset):
+            values = torch.arange(local_experts, device=device, dtype=torch.float32)
+            values = values + owner * local_experts + offset
+            return values.to(torch.bfloat16).view(-1, 1, 1).expand_as(slots).contiguous()
+
+        plan_first = make_plan(0, 1)
+        plan_rest = make_plan(1, local_experts)
+        first, second = weights_for(rank, 0), weights_for(rank, 64)
+        assert first.data_ptr() != second.data_ptr()
+
+        with pytest.raises(ValueError, match="contiguous BF16 local_weight"):
+            buffer.prefetch_weight_from_ptrs(plan_first, binding)
+        first_ref = weakref.ref(first)
+        done = buffer.prefetch_weight_from_ptrs(plan_first, binding, async_finish=True, local_weight=first)
+        del first
+        assert first_ref() is None
+        # Order the last read of the device table before reusing it on the caller stream.
+        torch_npu.npu.current_stream().wait_event(done)
+        assert buffer.prefetch_weight_from_ptrs(plan_rest, binding, local_weight=second) is None
+        owner = (rank + 1) % world
+        torch.testing.assert_close(slots[:1], weights_for(owner, 0)[:1], atol=0, rtol=0)
+        torch.testing.assert_close(slots[1:], weights_for(owner, 64)[1:], atol=0, rtol=0)
+        assert binding.expert_ptrs.data_ptr() == table_addr
+    finally:
+        torch.npu.synchronize()
+        finalize_shmem_and_release(source_tensors=(slots,), buffers=(buffer,))

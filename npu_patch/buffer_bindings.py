@@ -2,8 +2,7 @@
 
 Allocate/register symmetric sources before SHMEM init; prepare these bindings
 after init and before hot work. The caller still owns final-use/reuse ordering.
-Bindings carry no Buffer identity; callers must select storage compatible with
-the Buffer's layout and device.
+Callers must select storage compatible with the Buffer's layout and device.
 """
 
 from dataclasses import dataclass
@@ -72,6 +71,23 @@ class ExpertPointerBinding:
     def validate_expert_tensors(self, expert_tensors):
         """Reject replaced expert tensors or changed storage/layout."""
         validate_unchanged(tuple(expert_tensors), self.tensor_signatures)
+
+
+@dataclass(frozen=True, eq=False, repr=False)
+class WeightPrefetchBinding:
+    """Reusable slot view and device pointer table for one Buffer's prefetches.
+
+    Obtain with Buffer.prepare_weight_prefetch_binding. Keep the registered
+    slot layout and backing fixed. Each submission supplies its own weights.
+    """
+
+    comm_buffer: torch.Tensor
+    comm_buffer_source: torch.Tensor
+    expert_ptrs: torch.Tensor
+    local_shape: tuple[int, int, int]
+    expert_bytes: int
+    slot_ranges: tuple[tuple[int, int], ...]
+    _comm_stream: torch.Stream
 
 
 def validate_unchanged(refs, signatures):

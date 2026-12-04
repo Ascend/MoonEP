@@ -46,7 +46,7 @@ from .ops import (
 from .launchers import planning_workspace_sizes
 from .shmem_runtime import ShmemRuntime
 from .buffer_bindings import (
-    CommBuffers, ExpertPointerBinding, comm_context, overlaps, symmetric_source,
+    CommBuffers, ExpertPointerBinding, WeightPrefetchBinding, comm_context, overlaps, symmetric_source,
     tensor_signature, validate_unchanged,
 )
 
@@ -751,36 +751,97 @@ class Buffer:
         self.__dict__.setdefault('_native_storage_bindings', []).append(result)
         return result
 
+    def prepare_weight_prefetch_binding(self, comm_buffer_source: torch.Tensor) -> WeightPrefetchBinding:
+        """Prepare a registered BF16 [B,M,N] slot and an INT64 [L] table after SHMEM init."""
+        ctx = self._require_ctx()
+        slots = int(ctx['B'])
+        if (not isinstance(comm_buffer_source, torch.Tensor) or
+                comm_buffer_source.dtype != torch.bfloat16 or
+                comm_buffer_source.ndim != 3 or comm_buffer_source.shape[0] != slots or
+                min(comm_buffer_source.shape[1:]) <= 0 or not comm_buffer_source.is_contiguous() or
+                comm_buffer_source.device != ctx['hidden_buf_local'].device):
+            raise ValueError('weight prefetch slots must be contiguous BF16 [B,M,N] on the Buffer device')
+        comm_buffer = symmetric_source(comm_buffer_source)
+        local_experts = int(ctx['E']) // int(ctx['R'])
+        rows, cols = map(int, comm_buffer.shape[1:])
+        expert_bytes = rows * cols * comm_buffer.element_size()
+        slot_bytes = slots * expert_bytes
+        slot_ranges = tuple((start, start + slot_bytes)
+                            for start in (comm_buffer_source.data_ptr(), comm_buffer.data_ptr()))
+        expert_ptrs = torch.empty(local_experts, dtype=torch.int64, device=comm_buffer.device)
+        binding = WeightPrefetchBinding(comm_buffer, comm_buffer_source, expert_ptrs,
+                                        (local_experts, rows, cols), expert_bytes, slot_ranges, self._comm_stream)
+        self.__dict__.setdefault('_native_storage_bindings', []).append(binding)
+        return binding
+
+    def _update_expert_binding(self, binding: WeightPrefetchBinding, local_weight: torch.Tensor | None) -> None:
+        """Refresh the device pointer table on the stream that will consume it."""
+        if (not isinstance(local_weight, torch.Tensor) or local_weight.shape != binding.local_shape or
+                local_weight.dtype != torch.bfloat16 or local_weight.device != binding.comm_buffer.device or
+                not local_weight.is_contiguous()):
+            raise ValueError(f'expected contiguous BF16 local_weight {binding.local_shape} on the Buffer device')
+
+        start = local_weight.data_ptr()
+        end = start + binding.local_shape[0] * binding.expert_bytes
+        if any(start < slot_end and slot_start < end for slot_start, slot_end in binding.slot_ranges):
+            raise ValueError('local_weight must not alias its communication buffer')
+        # Each copy has its own pinned input. TorchNPU tracks its lifetime until the H2D copy finishes.
+        addresses = torch.tensor(list(range(start, end, binding.expert_bytes)), dtype=torch.int64,
+                                 device='cpu', pin_memory=True)
+        binding.expert_ptrs.copy_(addresses, non_blocking=True)
+        local_weight.record_stream(torch_npu.npu.current_stream())
+
     def _validate_pointer_binding(self, binding, plan, *, dtype):
         ctx = self._require_ctx()
-        if not isinstance(binding, ExpertPointerBinding):
+        dynamic = dtype == torch.bfloat16 and isinstance(binding, WeightPrefetchBinding)
+        if not dynamic and not isinstance(binding, ExpertPointerBinding):
             raise TypeError('expert pointer binding must be ExpertPointerBinding')
         if not ShmemRuntime.is_initialized() or getattr(ShmemRuntime, '_poisoned', False):
             raise RuntimeError('expert pointer execution requires initialized healthy SHMEM')
-        validate_unchanged(binding.expert_tensors, binding.tensor_signatures)
+        if dynamic:
+            if binding._comm_stream is not self._comm_stream:
+                raise ValueError('weight prefetch binding belongs to another Buffer')
+        else:
+            validate_unchanged(binding.expert_tensors, binding.tensor_signatures)
         if binding.comm_buffer.dtype != dtype:
             raise TypeError('expert pointer binding has the wrong projection dtype')
         self._validate_expert_plan(plan, binding.comm_buffer, 'expert pointer communication')
         return ctx
 
-    def prefetch_weight_from_ptrs(self, plan, weight_binding, async_finish: bool = False):
-        """Prefetch BF16 expert weights through their prepared address table."""
+    def prefetch_weight_from_ptrs(self, plan, weight_binding, async_finish: bool = False, *,
+                                  local_weight: torch.Tensor | None = None):
+        """Prefetch BF16 expert weights through their prepared address table.
+
+        For a WeightPrefetchBinding, pass the current contiguous BF16 [L,M,N]
+        local_weight. The caller orders preparation before first use and the
+        weight and plan producers before each submission. Across streams, order
+        each reuse after the previous table readers and slot consumers. Order
+        weight reshard or storage reuse after prefetch completes.
+        """
         binding = weight_binding
         ctx = self._validate_pointer_binding(binding, plan, dtype=torch.bfloat16)
+        dynamic = isinstance(binding, WeightPrefetchBinding)
+        if not dynamic and local_weight is not None:
+            raise TypeError('local_weight requires a WeightPrefetchBinding')
         operation = ctx['kernels']['prefetch'].compute_from_ptrs
         args = (ctx, binding.expert_ptrs, binding.comm_buffer, plan.experts_to_copy)
-
         if not async_finish:
+            if dynamic:
+                self._update_expert_binding(binding, local_weight)
             operation(*args)
             return None
 
         prev_stream = torch_npu.npu.current_stream()
         with torch_npu.npu.stream(self._comm_stream):
-            self._comm_stream.wait_stream(prev_stream)
+            if prev_stream != self._comm_stream:
+                self._comm_stream.wait_stream(prev_stream)
+            if dynamic:
+                self._update_expert_binding(binding, local_weight)
             operation(*args)
-            self._record_streams(
-                (*binding.expert_views, binding.comm_buffer, binding.comm_buffer_source, binding.expert_ptrs,
-                 plan.experts_to_copy), self._comm_stream)
+            tensors = (binding.comm_buffer, binding.comm_buffer_source, binding.expert_ptrs, plan.experts_to_copy)
+            if not dynamic:
+                tensors = (*binding.expert_views, *tensors)
+            self._record_streams(tensors, self._comm_stream)
         done = self._comm_stream.record_event()
         return done
 
