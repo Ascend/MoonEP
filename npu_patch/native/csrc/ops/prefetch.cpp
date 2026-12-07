@@ -44,7 +44,6 @@ torch::Tensor LaunchPrefetch(
     // The current SHMEM runtime is a single global instance.
 
     (void)instance_id;
-    (void)num_sms;
     // remote_expert is a logical cross-PE view. Its data pointer is the local
     // SHMEM chunk base; the device kernel resolves peer bases with
     // aclshmem_ptr and therefore does not require a globally contiguous view.
@@ -88,15 +87,10 @@ torch::Tensor LaunchPrefetch(
     TORCH_CHECK(E > 0 && H > 0 && Hp > 0 && B > 0,
                 "prefetch dimensions must be positive");
 
-    int32_t device_id = 0;
-    int64_t aicore_count = 0;
-    ASCEND_MOONEP_CHECK_ACL(aclrtGetDevice(&device_id));
-    ASCEND_MOONEP_CHECK_ACL(aclrtGetDeviceInfo(
-        device_id,
-        ACL_DEV_ATTR_AICORE_CORE_NUM,
-        &aicore_count));
-    TORCH_CHECK(aicore_count > 0, "current NPU has no available AICore");
-    const int64_t block_dim = aicore_count;
+    // Keep URMA pull at 32 AIVs even for callers that don't use a Buffer.
+    const int64_t prefetch_num_sms = use_udma ? 32 : num_sms;
+    TORCH_CHECK(prefetch_num_sms > 0 && prefetch_num_sms <= std::numeric_limits<uint32_t>::max(),
+                "prefetch num_sms must be a positive uint32");
 
     aclrtStream stream = c10_npu::getCurrentNPUStream().stream();
 #if defined(ASCEND_MOONEP_UDMA)
@@ -118,23 +112,12 @@ torch::Tensor LaunchPrefetch(
         H,
         Hp,
         B,
-        block_dim);
+        prefetch_num_sms);
     return prefetch_buffers;
 }
 
 
 namespace {
-int32_t PrefetchMteBlocks() {
-    int32_t device_id = 0;
-    int64_t cores = 0;
-    ASCEND_MOONEP_CHECK_ACL(aclrtGetDevice(&device_id));
-    ASCEND_MOONEP_CHECK_ACL(
-        aclrtGetDeviceInfo(device_id, ACL_DEV_ATTR_AICORE_CORE_NUM, &cores));
-    TORCH_CHECK(cores > 0 && cores <= std::numeric_limits<int32_t>::max(),
-                "current NPU reports an invalid AICore count");
-    return static_cast<int32_t>(cores);
-}
-
 int64_t CheckPushProjection(const torch::Tensor& source, const torch::Tensor& slots,
     const torch::Tensor& plan, int64_t local_experts, bool use_udma) {
     CheckNpuContiguous(source, "source");
@@ -159,10 +142,13 @@ int64_t CheckPushProjection(const torch::Tensor& source, const torch::Tensor& sl
 }
 
 torch::Tensor LaunchPrefetchPushPointers(torch::Tensor pointers, torch::Tensor slots,
-    torch::Tensor plan, int64_t local_experts, bool use_udma) {
+    torch::Tensor plan, int64_t local_experts, bool use_udma, int64_t num_sms) {
     if (use_udma) {
         TORCH_CHECK(prefetch_pointer_push_udma_available() == 1,
                     "URMA pointer PUSH unavailable; no MTE fallback");
+    } else {
+        TORCH_CHECK(num_sms > 0 && num_sms <= std::numeric_limits<int32_t>::max(),
+                    "MTE pointer prefetch num_sms must be a positive int32");
     }
     const int64_t elements = CheckPushProjection(pointers, slots, plan, local_experts, use_udma);
     TORCH_CHECK(pointers.scalar_type() == torch::kInt64 && pointers.dim() == 1 &&
@@ -181,7 +167,7 @@ torch::Tensor LaunchPrefetchPushPointers(torch::Tensor pointers, torch::Tensor s
             slots.data_ptr(), plan.data_ptr<int32_t>(), elements,
             static_cast<int32_t>(local_experts), static_cast<int32_t>(plan.size(0)),
             static_cast<int32_t>(slots.size(0)), static_cast<int32_t>(aclshmem_my_pe()),
-            PrefetchMteBlocks()));
+            static_cast<int32_t>(num_sms)));
     }
     BarrierAllOnStream(stream);
     return slots;

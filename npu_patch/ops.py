@@ -276,7 +276,7 @@ class PrefetchOp(KernelOp):
             ),
         )
         return launch_prefetch_from_ptrs(
-            source_ptrs, weight_slots, experts_to_copy, local_experts)
+            source_ptrs, weight_slots, experts_to_copy, local_experts, num_sms=self.num_sms)
 
 
 class GradReduceOp(KernelOp):

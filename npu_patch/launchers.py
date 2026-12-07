@@ -362,15 +362,15 @@ def launch_prefetch(
 
 
 def launch_prefetch_from_ptrs(source_ptrs, prefetch_buffers, experts_to_copy,
-                              local_experts):
-    """Submit prepared weight pointers through the PrefetchWeight custom class."""
+                              local_experts, *, num_sms: int = 32):
+    """Submit prepared weight pointers; MTE uses ``num_sms`` AIVs."""
     use_udma = _env_use_udma('prefetch')
     global _PREFETCH_WEIGHT
     if _PREFETCH_WEIGHT is None:
         _PREFETCH_WEIGHT = torch.classes.AscendMoonEP.PrefetchWeight(0)
     return _PREFETCH_WEIGHT.compute_from_ptrs(
         source_ptrs, prefetch_buffers, experts_to_copy,
-        local_experts, use_udma)
+        local_experts, use_udma, num_sms)
 
 
 def launch_grad_reduce(

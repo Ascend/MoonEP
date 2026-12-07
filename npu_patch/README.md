@@ -196,6 +196,25 @@ Ascend多卡传输每个对称块按实际 shape 精确分配
 本身即对称块，下游算子通过 `tensor.data_ptr()` 获取对称基址（host 侧
 put/get/signal/free 需要 Buffer 时现场构造）。
 
+### Ascend 的 barrier 与 `Buffer.num_sms`
+
+A2、A3、A5 的 MoonEP on-stream WORLD barrier 默认使用 `aiv-unified`，只启动 AIV，
+保留 `quiet + team sync`。有 Buffer 时使用归一后的 `num_sms`，无 Buffer 时使用 32。
+`Buffer.num_sms` 缺省为 32；纯 MTE 的正整数请求限制到 `[8, 56]`，超界时告警；只要
+实际启用了任一 URMA 算子，就告警并使用 `num_sms=32`。核数不会按各 rank 的配额悄悄调小。
+
+MTE pull 和指针 push 预取都使用传入的 `num_sms`，不读整卡 AICore 数；低层指针
+push 未指定 `num_sms` 时用 32。URMA pull 固定 32，包括不经过 Buffer 的低层调用；
+URMA 指针 push 的搬运仍只用一个 worker，前后的 WORLD barrier 独立选择模式和核数。
+
+`barrier_mode` 支持 `mixed`、单 AIV 的 `aiv` 和 `aiv-unified`。`Buffer(barrier_mode=...)`
+和 pointer PUSH benchmark 的 `--barrier-mode` 优先于 `ASCEND_MOONEP_BARRIER_MODE`。
+同一个 SHMEM WORLD 的所有 rank 须同序提交屏障并使用相同模式；`aiv-unified` 还要求
+使用相同的屏障核数，且流的 AIV 配额足够。
+
+原有 `ASCEND_MOONEP_ASYNC_BARRIER=0` 的阻塞回退、`ShmemRuntime.barrier()` 和直接调用的
+SHMEM SDK 均不变。
+
 ### 使用流程
 
 当前只有 buffer-backed 初始化（`ShmemRuntime.init_with_buffer` /

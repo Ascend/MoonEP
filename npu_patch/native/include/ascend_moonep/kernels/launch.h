@@ -187,6 +187,7 @@ ASCEND_MOONEP_EXPORT int moonep_prefetch_pointer_push_mte(
 
 ASCEND_MOONEP_EXPORT int prefetch_pointer_push_udma_available();
 ASCEND_MOONEP_EXPORT int aclshmemx_barrier_all_on_stream_aiv(void* stream);
+ASCEND_MOONEP_EXPORT int moonep_barrier_all_on_stream_aiv(void* stream, uint32_t blocks);
 ASCEND_MOONEP_EXPORT int moonep_prefetch_pointer_push_udma(
     void* stream, uint8_t* pointers, uint8_t* slots, uint8_t* plan,
     int64_t experts, int64_t row_elements, int64_t num_slots);

@@ -151,9 +151,9 @@ public:
 
     explicit PrefetchWeight(int64_t /*local_mem_size*/) {}
     torch::Tensor compute_from_ptrs(torch::Tensor pointers, torch::Tensor slots,
-        torch::Tensor plan, int64_t local_experts, bool use_udma) {
+        torch::Tensor plan, int64_t local_experts, bool use_udma, int64_t num_sms) {
         return ascend_moonep::ops::LaunchPrefetchPushPointers(
-            pointers, slots, plan, local_experts, use_udma);
+            pointers, slots, plan, local_experts, use_udma, num_sms);
     }
 
     void destroy() {}
@@ -519,7 +519,10 @@ static auto prefetch_weight_registry =
     torch::jit::class_<ascend_moonep::torch_classes::PrefetchWeight>("AscendMoonEP", "PrefetchWeight")
         .def(torch::jit::init<int64_t>())
         .def("compute", &ascend_moonep::torch_classes::PrefetchWeight::compute)
-        .def("compute_from_ptrs", &ascend_moonep::torch_classes::PrefetchWeight::compute_from_ptrs)
+        .def("compute_from_ptrs", &ascend_moonep::torch_classes::PrefetchWeight::compute_from_ptrs,
+             "", {torch::arg("pointers"), torch::arg("slots"), torch::arg("plan"),
+                  torch::arg("local_experts"), torch::arg("use_udma"),
+                  torch::arg("num_sms") = int64_t{32}})
         .def("destroy", &ascend_moonep::torch_classes::PrefetchWeight::destroy);
 
 static auto grad_reduce_registry =

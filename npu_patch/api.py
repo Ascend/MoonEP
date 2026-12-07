@@ -179,6 +179,7 @@ def _create_context(
     rank: int | None = None,
     use_udma: bool = True,
     udma_flags: dict | None = None,
+    barrier_mode: str | None = None,
 ) -> dict:
     """Pre-allocate all shmem symmetric chunks and local temp buffers.
 
@@ -213,6 +214,24 @@ def _create_context(
     max_sms = getattr(props, "multi_processor_count", 32)
     num_sms_dedup = _num_sms_dedup_from_env(max_sms)
     udma_supported = _is_ascend950(device, props)
+    ctx_udma_flags = {'planning': False, 'dispatch': True, 'combine': True,
+                      'prefetch': True, 'grad_reduce': True}
+    requested_udma = {name: bool(use_udma) for name in ctx_udma_flags}
+    if udma_flags:
+        requested_udma.update({name: bool(value) for name, value in udma_flags.items()})
+    effective_udma = {name: bool(udma_supported and ctx_udma_flags[name] and requested_udma[name])
+                      for name in ctx_udma_flags}
+    if any(effective_udma.values()):
+        warnings.warn(f'MoonEP URMA enabled; using num_sms=32 (requested {num_sms})',
+                      RuntimeWarning, stacklevel=3)
+        num_sms = 32
+    elif not 8 <= num_sms <= 56:
+        # Keep the MTE range in sync with MakePlanningWorkspaceLayout.
+        bounded = min(max(num_sms, 8), 56)
+        warnings.warn(f'MoonEP MTE planning supports num_sms in [8, 56]; '
+                      f'using num_sms={bounded} (requested {num_sms})',
+                      RuntimeWarning, stacklevel=3)
+        num_sms = bounded
 
     epn = E // R
     assert E % R == 0, f"E ({E}) must be divisible by R ({R})"
@@ -235,6 +254,7 @@ def _create_context(
         "planning requires 0 < S*K < int32_max: "
         f"S={S}, K={K}, S*K={N}, int32_max={int32_max}"
     )
+    barrier_mode = _extend_context(num_sms, barrier_mode=barrier_mode)
     planning_local_elems, planning_symmetric_bytes = planning_workspace_sizes(
         S, K, E, NvS, R, num_sms
     )
@@ -290,13 +310,6 @@ def _create_context(
         'prefetch': PrefetchOp(ws_bytes=0, num_sms=num_sms),
         'grad_reduce': GradReduceOp(ws_bytes=0, num_sms=num_sms),
     }
-    ctx_udma_flags = {'planning': False, 'dispatch': True, 'combine': True,
-                      'prefetch': True, 'grad_reduce': True}
-    requested_udma = {name: bool(use_udma) for name in ctx_udma_flags}
-    if udma_flags:
-        requested_udma.update({name: bool(value) for name, value in udma_flags.items()})
-    effective_udma = {name: bool(udma_supported and ctx_udma_flags[name] and requested_udma[name])
-                      for name in ctx_udma_flags}
     os.environ['ASCEND_MOONEP_USE_UDMA'] = '1' if any(effective_udma.values()) else '0'
     for name, enabled in effective_udma.items():
         os.environ[f'ASCEND_MOONEP_{name.upper()}_USE_UDMA'] = '1' if enabled else '0'
@@ -345,6 +358,7 @@ def _create_context(
         'weights_buf_local': weights_buf[:NvS],
         # Kernel ops + barrier state
         'kernels': kernels,
+        'barrier_mode': barrier_mode,
         '_barrier_round': 0,
         # Buffer-backed: translated by _ensure_shmem_views after
         # init_with_buffer.
@@ -367,31 +381,18 @@ def _create_context(
     return ctx
 
 
-_BARRIER_MODE = None
-
-
-def _extend_context(ctx: dict, *, barrier_mode: str | None = None) -> dict:
-    """Configure one process-wide barrier policy before SHMEM initialization.
-
-    Layouts and workspaces remain owned by the original _create_context.
-    All Buffers/ranks must use the same mode; never change the environment
-    while operations are in flight. The policy is independent of use_udma.
-    """
+def _extend_context(num_sms: int, *, barrier_mode: str | None) -> str:
+    """Validate the process-wide policy before VMM allocation; bind after construction."""
     from . import buffer_c
-    global _BARRIER_MODE
     if (ShmemRuntime.is_initialized() or getattr(ShmemRuntime, '_poisoned', False)
             or buffer_c._SHMEM_BACKING_LOCKED):
         raise RuntimeError('extend context before SHMEM initialization and backing lock')
-    mode = (os.environ.get('ASCEND_MOONEP_BARRIER_MODE', 'mixed')
+    mode = (os.environ.get('ASCEND_MOONEP_BARRIER_MODE', 'aiv-unified')
             if barrier_mode is None else barrier_mode)
-    if mode not in ('mixed', 'aiv'):
-        raise ValueError('barrier_mode must be mixed or aiv')
-    if _BARRIER_MODE is not None and mode != _BARRIER_MODE:
-        raise RuntimeError('all Buffers in a process must use the same barrier_mode')
-    os.environ['ASCEND_MOONEP_BARRIER_MODE'] = mode
-    _BARRIER_MODE = mode
-    ctx['barrier_mode'] = mode
-    return ctx
+    if mode not in ('mixed', 'aiv', 'aiv-unified'):
+        raise ValueError('barrier_mode must be mixed, aiv, or aiv-unified')
+    _C._set_world_barrier_policy(mode, num_sms, validate_only=True)
+    return mode
 
 
 class Buffer:
@@ -434,7 +435,10 @@ class Buffer:
         NvS layout). ``enable_pdl`` is reserved on Ascend (CUDA programmatic
         dependent launch has no equivalent) and kept only for API compatibility.
         ``rank`` may be supplied by bootstrap paths that do not create a
-        torch.distributed process group.
+        torch.distributed process group. On A2/A3/A5, the default on-stream
+        barrier mode is ``aiv-unified``, using this Buffer's effective
+        ``num_sms``. An explicit mode overrides ``ASCEND_MOONEP_BARRIER_MODE``.
+        ``mixed`` and single-AIV ``aiv`` remain available.
         """
         # Buffer-backed only: at construction shmem is uninitialized; the comm
         # chunks are CANN VMM allocations registered in the global descriptor
@@ -481,17 +485,13 @@ class Buffer:
             rank=rank,
             use_udma=use_udma,
             udma_flags=udma_flags,
-        )
-        # Buffer-backed: set True by _ensure_shmem_views after init_with_buffer.
-        self._shmem_ready = False
-        _extend_context(
-            self._ctx,
             barrier_mode=barrier_mode,
         )
         self._comm_stream = torch_npu.npu.Stream(
             device=int(self._ctx['device']),
             priority=self.comm_stream_priority,
         )
+        _C._set_world_barrier_policy(self._ctx['barrier_mode'], self._ctx['num_sms'])
 
     @property
     def destroyed(self) -> bool:

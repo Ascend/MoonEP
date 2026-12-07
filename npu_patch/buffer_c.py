@@ -19,6 +19,7 @@ Difference from the Python-package version: RAII -- the deleter runs
 from __future__ import annotations
 
 import math
+import os
 
 import torch
 
@@ -406,6 +407,15 @@ def create_sym_tensor_from_ptr(ptr, shape, dtype: torch.dtype, device,
         metadata, storage)
 
 
+def _vmm_access_device_id(device: int) -> int:
+    mode = os.environ.get("ASCEND_MOONEP_VMM_ACCESS_ID", "physical").strip().lower()
+    if mode == "logical":
+        return device
+    if mode == "physical":
+        return local_physical_id(device)
+    raise ValueError(f"ASCEND_MOONEP_VMM_ACCESS_ID must be physical or logical, got {mode!r}")
+
+
 def create_vmm_physical(shape, dtype: torch.dtype, device: int):
     """Allocate a CANN VMM physical chunk and wrap its source_va as an NPU
     tensor.
@@ -424,22 +434,15 @@ def create_vmm_physical(shape, dtype: torch.dtype, device: int):
 
     ``device`` is the current logical device id (the visible 0..N-1 index from
     the torch.npu / ``aclrtSetDevice`` viewpoint) and must equal
-    ``torch.npu.current_device()``. Note VMM has two id spaces (measured
-    different on Ascend950 with ``ASCEND_RT_VISIBLE_DEVICES=4,5``):
-      - ``aclrtMemGetAllocationGranularity`` / ``aclrtMallocPhysical`` /
-        ``aclrtMapMem`` use the visible index ``device`` (passing 4/5 raises
-        107001);
-      - ``aclrtMemSetAccess``'s ``desc.location.id`` uses the physical card id,
-        i.e. the entry in ``ASCEND_RT_VISIBLE_DEVICES`` (4/5 under mask "4,5";
-        passing 0/1 raises 507899), obtained via ``_device.local_physical_id``.
+    ``torch.npu.current_device()``. VMM allocation always uses this logical ID.
+    ``aclrtMemSetAccess`` uses the physical ID unless
+    ``ASCEND_MOONEP_VMM_ACCESS_ID=logical`` is set.
     The returned tensor lives on that logical device.
     """
     nbytes = _chunk_nbytes(shape, dtype)
     device_id = int(device)
     _require_current_device(device_id)
-    # Alloc uses the visible index; set_access uses the physical card id
-    # (see docstring).
-    access_device_id = local_physical_id(device_id)
+    access_device_id = _vmm_access_device_id(device_id)
     gran = int(acl_vmm_granularity(device_id))
     alloc_size = ((nbytes + gran - 1) // gran) * gran
     # On A3/A5 fabric_bytes is non-empty (acl_vmm_alloc_source exports Fabric V2
@@ -608,15 +611,13 @@ def create_full_projection_tensor(home, slot, E, B, rank, device):
     physical handle is mapped into two VAs (source_va and the projection
     base); physical memory stays owned by home/slot's ``_vmm_allocation``.
 
-    ``device`` is the current logical device id (visible index, must equal
-    ``torch.npu.current_device()``): used by ``acl_vmm_granularity`` /
-    ``acl_vmm_map``, while ``acl_vmm_set_access`` uses the corresponding
-    physical card id (``_device.local_physical_id(device)``; 4/5 under mask
-    "4,5").
+    ``device`` is the current logical device id. Access permissions use the
+    same ID policy as ``create_vmm_physical``.
     """
     H, Hp = int(home.shape[1]), int(home.shape[2])
     row = H * Hp * int(home.element_size())
     _require_current_device(int(device))
+    access_device_id = _vmm_access_device_id(int(device))
     gran = int(acl_vmm_granularity(int(device)))
     epn = int(home.shape[0])
     home_alloc = getattr(home, '_vmm_allocation', None)
@@ -648,8 +649,7 @@ def create_full_projection_tensor(home, slot, E, B, rank, device):
         for alloc, off in ((home_alloc, home_off), (slot_alloc, slot_off)):
             va = base + off
             acl_vmm_map(va, int(alloc.size), alloc.mem_handle, 0)
-            acl_vmm_set_access(va, int(alloc.size),
-                               local_physical_id(int(device)))
+            acl_vmm_set_access(va, int(alloc.size), access_device_id)
             segments.append((va, int(alloc.size), alloc.mem_handle))
     except Exception:
         for va, _, _ in segments:

@@ -7,7 +7,7 @@ Each rank owns a per-rank symmetric chunk ``[epn + B, H, H']`` bf16; the first
 ``epn`` rows are this rank's local expert weights (the ``source_ptrs`` table) and
 the local ``[B, H, H']`` slice is the prefetch-slot buffer. Unlike the GET path
 the sources are passed as BF16 pointers and the whole ``[R, B]`` plan is passed
-instead of this rank's ``experts_to_copy`` row; ``--barrier-mode {mixed,aiv}``
+instead of this rank's ``experts_to_copy`` row; ``--barrier-mode {mixed,aiv,aiv-unified}``
 selects the native pre/post barrier variant (this path does not take
 ``--num-sms``).
 
@@ -135,10 +135,15 @@ def parse_args(argv=None):
     ap.add_argument("--Hp", type=int, default=EXP_HP)
     ap.add_argument("--B", type=int, default=14)
     ap.add_argument("--nremote", type=int, default=2)
-    ap.add_argument("--barrier-mode", choices=("mixed", "aiv"), default="mixed",
+    barrier_modes = ("mixed", "aiv", "aiv-unified")
+    ap.add_argument("--barrier-mode", choices=barrier_modes,
+                    default=os.environ.get("ASCEND_MOONEP_BARRIER_MODE", "aiv-unified"),
                     help="Native pre/post barrier variant for the PUSH path.")
     ap.add_argument("--ip-port", help="SHMEM bootstrap URL for multi-node runs")
-    return ap.parse_args(argv)
+    args = ap.parse_args(argv)
+    if args.barrier_mode not in barrier_modes:
+        ap.error(f"unsupported ASCEND_MOONEP_BARRIER_MODE: {args.barrier_mode!r}")
+    return args
 
 
 def bench_case(case, args, rank, group, R):

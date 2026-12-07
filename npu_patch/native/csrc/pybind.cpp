@@ -1,6 +1,7 @@
 #include <torch/extension.h>
 
 #include "acl_shared_buffer.h"
+#include "barrier.h"
 #include "launcher.h"
 #include "shmem.h"
 
@@ -12,6 +13,8 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         py::int_(sizeof(aclshmemx_buffer_optional_attr_t));
 
     using py::arg;
+    m.def("_set_world_barrier_policy", &ascend_moonep::SetWorldBarrierPolicy,
+          arg("mode"), arg("num_sms"), arg("validate_only") = false);
     m.def("launch_device_barrier_bench", &LaunchDeviceBarrierBench,
           arg("iterations"), arg("block_dim") = 32,
           "Launch a device kernel containing only repeated "

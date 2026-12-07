@@ -199,6 +199,7 @@ int acl_shmem_finalize() {
     if (rc == 0) {
         g_init_path = InitPath::NONE;
         g_finalize_failure_rc = 0;
+        ResetWorldBarrierPolicy();
     } else {
         g_finalize_failure_rc = rc;
     }
