@@ -90,6 +90,20 @@ class WeightPrefetchBinding:
     _comm_stream: torch.Stream
 
 
+@dataclass(frozen=True, eq=False, repr=False)
+class GradReduceBinding:
+    """Reusable FP32 slot view and device table for gradient destinations.
+
+    Obtain with Buffer.prepare_grad_reduce_binding. The slot backing stays
+    fixed; each submission supplies the current accumulation targets.
+    """
+
+    comm_buffer: torch.Tensor
+    comm_buffer_source: torch.Tensor
+    expert_ptrs: torch.Tensor
+    _comm_stream: torch.Stream
+
+
 def validate_unchanged(refs, signatures):
     if tuple(tensor_signature(ref) for ref in refs) != signatures:
         raise ValueError("prepared storage was rebound or its layout changed")

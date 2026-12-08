@@ -46,8 +46,8 @@ from .ops import (
 from .launchers import planning_workspace_sizes
 from .shmem_runtime import ShmemRuntime
 from .buffer_bindings import (
-    CommBuffers, ExpertPointerBinding, WeightPrefetchBinding, comm_context, overlaps, symmetric_source,
-    tensor_signature, validate_unchanged,
+    CommBuffers, ExpertPointerBinding, GradReduceBinding, WeightPrefetchBinding, comm_context, overlaps,
+    symmetric_source, tensor_signature, validate_unchanged,
 )
 
 logger = logging.getLogger(__name__)
@@ -728,22 +728,9 @@ class Buffer:
         comm_buffer = symmetric_source(comm_buffer_source)
         addresses, ranges = self._validate_expert_tensors(
             expert_tensors, comm_buffer, dtype=dtype, operation='prepare expert pointers', expected_experts=local_experts)
-        slot_bytes = comm_buffer_source.numel() * comm_buffer_source.element_size()
-        if any(start < base + slot_bytes and base < end
-               for base in (comm_buffer_source.data_ptr(), comm_buffer.data_ptr()) for start, end in ranges):
-            raise ValueError('expert tensors must not alias their communication buffer')
+        self._validate_expert_ranges(ranges, comm_buffer_source, comm_buffer, dtype=dtype)
         if dtype == torch.float32:
-            ordered = sorted(ranges)
-            if any(a[1] > b[0] for a, b in zip(ordered, ordered[1:])):
-                raise ValueError('canonical gradient destinations must not overlap')
-            if slots != local_experts:
-                raise ValueError('gradient reduction requires one gradient slot per local expert')
-            use_udma = ctx.get('_grad_reduce_use_udma', False)
-            if use_udma and ctx.get('_grad_reduce_target_workspace') is None:
-                blocks = int(min(ctx['num_sms'], 64))
-                elements = 512 * 1024 * max(2 * blocks, ranks * slots)
-                ctx['_grad_reduce_target_workspace'] = torch.empty(
-                    elements, dtype=torch.float32, device=comm_buffer.device)
+            self._prepare_grad_reduce_storage(ctx, comm_buffer)
         expert_views = tuple(ref.detach() for ref in expert_tensors)
         expert_ptrs = torch.tensor(addresses, dtype=torch.int64, device=comm_buffer.device)
         result = ExpertPointerBinding(expert_tensors, expert_views, comm_buffer, comm_buffer_source, expert_ptrs,
@@ -774,6 +761,34 @@ class Buffer:
         self.__dict__.setdefault('_native_storage_bindings', []).append(binding)
         return binding
 
+    def prepare_grad_reduce_binding(self, comm_buffer_source: torch.Tensor) -> GradReduceBinding:
+        """Prepare registered FP32 slots and an INT64 target table after SHMEM init."""
+        ctx = self._require_ctx()
+        slots = int(ctx['B'])
+        if (not isinstance(comm_buffer_source, torch.Tensor) or
+                comm_buffer_source.dtype != torch.float32 or
+                comm_buffer_source.ndim != 3 or comm_buffer_source.shape[0] != slots or
+                min(comm_buffer_source.shape[1:]) <= 0 or not comm_buffer_source.is_contiguous() or
+                comm_buffer_source.device != ctx['hidden_buf_local'].device):
+            raise ValueError('grad reduce slots must be contiguous FP32 [B,M,N] on the Buffer device')
+        comm_buffer = symmetric_source(comm_buffer_source)
+        self._prepare_grad_reduce_storage(ctx, comm_buffer)
+        expert_ptrs = torch.empty(slots, dtype=torch.int64, device=comm_buffer.device)
+        binding = GradReduceBinding(comm_buffer, comm_buffer_source, expert_ptrs, self._comm_stream)
+        self.__dict__.setdefault('_native_storage_bindings', []).append(binding)
+        return binding
+
+    @staticmethod
+    def _prepare_grad_reduce_storage(ctx, comm_buffer):
+        ranks, slots = int(ctx['R']), int(ctx['B'])
+        if slots != int(ctx['E']) // ranks:
+            raise ValueError('gradient reduction requires one gradient slot per local expert')
+        if ctx.get('_grad_reduce_use_udma', False) and ctx.get('_grad_reduce_target_workspace') is None:
+            blocks = min(int(ctx['num_sms']), 64)
+            elements = 512 * 1024 * max(2 * blocks, ranks * slots)
+            ctx['_grad_reduce_target_workspace'] = torch.empty(
+                elements, dtype=torch.float32, device=comm_buffer.device)
+
     def _update_expert_binding(self, binding: WeightPrefetchBinding, local_weight: torch.Tensor | None) -> None:
         """Refresh the device pointer table on the stream that will consume it."""
         if (not isinstance(local_weight, torch.Tensor) or local_weight.shape != binding.local_shape or
@@ -791,16 +806,32 @@ class Buffer:
         binding.expert_ptrs.copy_(addresses, non_blocking=True)
         local_weight.record_stream(torch_npu.npu.current_stream())
 
+    def _update_grad_binding(self, binding: GradReduceBinding, grad_targets: Sequence[torch.Tensor] | None,
+                             stream: torch.Stream) -> None:
+        """Refresh the device target table on the stream that will consume it."""
+        if grad_targets is None:
+            raise TypeError('GradReduceBinding requires grad_targets')
+        targets = tuple(grad_targets)
+        addresses, ranges = self._validate_expert_tensors(
+            targets, binding.comm_buffer, dtype=torch.float32, operation='reduce grad to pointers',
+            expected_experts=binding.expert_ptrs.numel())
+        self._validate_expert_ranges(ranges, binding.comm_buffer_source, binding.comm_buffer, dtype=torch.float32)
+        self._record_streams(targets, stream)
+        pinned_addresses = torch.tensor(addresses, dtype=torch.int64, device='cpu', pin_memory=True)
+        binding.expert_ptrs.copy_(pinned_addresses, non_blocking=True)
+
     def _validate_pointer_binding(self, binding, plan, *, dtype):
         ctx = self._require_ctx()
-        dynamic = dtype == torch.bfloat16 and isinstance(binding, WeightPrefetchBinding)
+        dynamic_type = WeightPrefetchBinding if dtype == torch.bfloat16 else GradReduceBinding
+        dynamic = isinstance(binding, dynamic_type)
         if not dynamic and not isinstance(binding, ExpertPointerBinding):
-            raise TypeError('expert pointer binding must be ExpertPointerBinding')
+            raise TypeError(f'expert pointer binding must be ExpertPointerBinding or {dynamic_type.__name__}')
         if not ShmemRuntime.is_initialized() or getattr(ShmemRuntime, '_poisoned', False):
             raise RuntimeError('expert pointer execution requires initialized healthy SHMEM')
         if dynamic:
             if binding._comm_stream is not self._comm_stream:
-                raise ValueError('weight prefetch binding belongs to another Buffer')
+                operation = 'weight prefetch' if dtype == torch.bfloat16 else 'grad reduce'
+                raise ValueError(f'{operation} binding belongs to another Buffer')
         else:
             validate_unchanged(binding.expert_tensors, binding.tensor_signatures)
         if binding.comm_buffer.dtype != dtype:
@@ -845,28 +876,49 @@ class Buffer:
         done = self._comm_stream.record_event()
         return done
 
-    def reduce_grad_to_ptrs(self, plan, grad_binding, async_finish: bool = False):
-        """Accumulate FP32 slot gradients into prepared expert destinations."""
+    def reduce_grad_to_ptrs(self, plan, grad_binding, async_finish: bool = False, *,
+                            grad_targets: Sequence[torch.Tensor] | None = None):
+        """Accumulate FP32 slot gradients into prepared expert destinations.
+
+        For a GradReduceBinding, supply one contiguous FP32 tensor per local
+        expert in grad_targets. Every reduction adds to its targets' current
+        values. When continuing an accumulation in replacement storage, carry
+        over the previous gradients before submission.
+
+        Publish all ranks' slots before reduction. The caller orders target
+        producers, target consumers and the reuse of slots, the pointer table
+        and the shared UDMA workspace. Use the returned event to order other
+        streams after an async reduction and its slot clear.
+        """
         binding = grad_binding
         ctx = self._validate_pointer_binding(binding, plan, dtype=torch.float32)
+        dynamic = isinstance(binding, GradReduceBinding)
+        if not dynamic and grad_targets is not None:
+            raise TypeError('grad_targets requires a GradReduceBinding')
+
+        operation = ctx['kernels']['grad_reduce'].compute_targets
+        args = (ctx, binding.expert_ptrs, binding.comm_buffer, plan.experts_to_copy)
+        rank, num_sms = int(ctx['rank']), int(ctx['num_sms'])
+        tensors = (binding.comm_buffer, binding.comm_buffer_source, binding.expert_ptrs, plan.experts_to_copy,
+                   ctx.get('_grad_reduce_target_workspace'))
         if not async_finish:
-            ctx['kernels']['grad_reduce'].compute_targets(
-                ctx, binding.expert_ptrs, binding.comm_buffer, plan.experts_to_copy,
-                rank=int(ctx['rank']),
-                num_sms=int(ctx['num_sms']))
+            if dynamic:
+                stream = torch_npu.npu.current_stream()
+                self._update_grad_binding(binding, grad_targets, stream)
+                self._record_streams(tensors, stream)
+            operation(*args, rank=rank, num_sms=num_sms)
             return None
 
         prev_stream = torch_npu.npu.current_stream()
         with torch_npu.npu.stream(self._comm_stream):
-            self._comm_stream.wait_stream(prev_stream)
-            ctx['kernels']['grad_reduce'].compute_targets(
-                ctx, binding.expert_ptrs, binding.comm_buffer, plan.experts_to_copy,
-                rank=int(ctx['rank']),
-                num_sms=int(ctx['num_sms']))
-            self._record_streams(
-                (*binding.expert_views, binding.comm_buffer, binding.comm_buffer_source, binding.expert_ptrs,
-                 plan.experts_to_copy, ctx.get('_grad_reduce_target_workspace')),
-                self._comm_stream)
+            if prev_stream != self._comm_stream:
+                self._comm_stream.wait_stream(prev_stream)
+            if dynamic:
+                self._update_grad_binding(binding, grad_targets, self._comm_stream)
+            operation(*args, rank=rank, num_sms=num_sms)
+            if not dynamic:
+                tensors = (*binding.expert_views, *tensors)
+            self._record_streams(tensors, self._comm_stream)
         done = self._comm_stream.record_event()
         return done
 
@@ -981,6 +1033,17 @@ class Buffer:
             addresses.append(begin)
             ranges.append((begin, end))
         return addresses, ranges
+
+    @staticmethod
+    def _validate_expert_ranges(ranges, comm_buffer_source, comm_buffer, *, dtype):
+        slot_bytes = comm_buffer_source.numel() * comm_buffer_source.element_size()
+        if any(start < base + slot_bytes and base < end
+               for base in (comm_buffer_source.data_ptr(), comm_buffer.data_ptr()) for start, end in ranges):
+            raise ValueError('expert tensors must not alias their communication buffer')
+        if dtype == torch.float32:
+            ordered = sorted(ranges)
+            if any(a[1] > b[0] for a, b in zip(ordered, ordered[1:])):
+                raise ValueError('canonical gradient destinations must not overlap')
 
 
     def _validate_expert_plan(self, plan, comm_buffer, operation):
