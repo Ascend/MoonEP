@@ -15,7 +15,7 @@ data:
   repeat: true
 
 training:
-  steps: 100
+  steps: 2000
   seed: 42
   lr: 1.0e-5
   min_lr: 1.0e-6

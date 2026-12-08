@@ -120,7 +120,9 @@ A JSONL sample looks like this:
 Each node needs equivalent training files. The dataset needs at least
 `NNODES * NPROC_PER_NODE * micro_batch_size` samples after preprocessing.
 Each optimizer step processes one microbatch per rank.
-Both recipes set `data.max_seq_length: 1024` and `data.repeat: true`.
+The A3 recipe sets `data.max_seq_length: 1024` and the Ascend 950 recipe
+sets `data.max_seq_length: 4096`. Both set `data.repeat: true` and
+`training.steps: 2000`.
 With repetition enabled, training starts another pass over the dataset as
 needed to reach `training.steps`. Set `data.repeat: false` to limit training
 to one pass, up to the same step limit. Both modes use complete batches.
@@ -132,9 +134,16 @@ MoonEP checkout.
 
 ```bash
 # Run on each node after exporting the environment variables above.
-NNODES=8 NPROC_PER_NODE=16 python example/deepseek_v4/run.py example/deepseek_v4/a3_8x16.yaml
+NNODES=8 NPROC_PER_NODE=16 python npu_patch/example/deepseek_v4/run.py npu_patch/example/deepseek_v4/a3_8x16.yaml
 # Use this command for the 950 cluster.
-NNODES=8 NPROC_PER_NODE=8 python example/deepseek_v4/run.py example/deepseek_v4/a5_8x8.yaml
+NNODES=8 NPROC_PER_NODE=8 python npu_patch/example/deepseek_v4/run.py npu_patch/example/deepseek_v4/a5_8x8.yaml
+```
+
+On hosts with CANN and ATB under `/usr/local/Ascend`, the shell launcher
+loads both environments and defaults to the eight-node 950 recipe:
+
+```bash
+bash npu_patch/example/deepseek_v4/run.sh
 ```
 
 Use the same backend across all eight nodes. Add
@@ -143,19 +152,20 @@ recipe and torchrun arguments with addresses and file paths omitted.
 
 SHMEM bootstrap defaults to `MASTER_ADDR` at `MASTER_PORT + 1`.
 Use `MOONEP_SHMEM_IP_PORT` to override the endpoint.
-The Ascend 950 recipe enables UDMA for dispatch, combine, weight prefetch,
-and gradient reduction under `parallel.moonep_config`.
+The Ascend 950 recipe enables UDMA for dispatch, combine, and weight prefetch
+under `parallel.moonep_config`. Gradient reduction uses MTE.
 The current A3 MoonEP kernels use MTE, which requires peer-accessible
 device memory across the full EP group, such as an HCCS domain spanning
 the nodes. The TCP endpoint only initializes the group. On nodes connected
 solely by RoCE/RDMA, use the HCCL All-to-All backend.
 
 ```text
-example/deepseek_v4/
+npu_patch/example/deepseek_v4/
 ├── README.md
 ├── a3_8x16.yaml            -> 128-rank recipe
 ├── a5_8x8.yaml             -> 64-rank recipe
 ├── run.py                 -> YAML validation and torchrun
+├── run.sh                 -> shell launcher
 ├── train.py               -> FSDPTurbo training loop and step timing
 └── flash_model.py          -> configurable model and shard-local weight loading
 ```

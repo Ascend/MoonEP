@@ -7,7 +7,7 @@ parallel:
     dispatch_use_udma: true
     combine_use_udma: true
     prefetch_use_udma: true
-    grad_reduce_use_udma: true
+    grad_reduce_use_udma: false
 
 model:
   num_hidden_layers: 4
@@ -15,12 +15,12 @@ model:
 
 data:
   text_column: text
-  max_seq_length: 1024
+  max_seq_length: 4096
   micro_batch_size: 1
   repeat: true
 
 training:
-  steps: 100
+  steps: 2000
   seed: 42
   lr: 1.0e-5
   min_lr: 1.0e-6
