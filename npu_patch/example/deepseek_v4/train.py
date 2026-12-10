@@ -39,6 +39,12 @@ class FlashTrainer(BaseTrainer):
         model.register_forward_pre_hook(self._time_forward, prepend=True)
         return model
 
+    def _release_model_resources(self):
+        torch.accelerator.synchronize()
+        if dist.is_initialized():
+            dist.barrier()
+        super()._release_model_resources()
+
     def build_optimizer(self):
         groups = {"ep": [], "non_ep": []}
         for name, parameter in self.model.named_parameters():
