@@ -16,7 +16,7 @@ EXPERTS = "model.layers.{*}.mlp.experts"
 FSDP_MODULES = ["model.embed_tokens", "model.layers.{*}", "model.norm"]
 MODEL_OPS = dict.fromkeys(
     ("clipped_swiglu", "rms_norm", "mhc_pre_sinkhorn", "mhc_post", "sparse_flash_mla", "rope"), "eager"
-)
+) | {"sparse_flash_mla": "ascendc"}
 UDMA_OPTIONS = {"dispatch_use_udma", "combine_use_udma", "prefetch_use_udma", "grad_reduce_use_udma"}
 DEFAULTS = {
     "parallel": {"ep": None, "fsdp": None, "backend": "moonep", "fixed_router": False, "moonep_config": {}},

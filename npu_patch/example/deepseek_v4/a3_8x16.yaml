@@ -2,7 +2,7 @@ parallel:
   fsdp: 128
   ep: 128
   backend: moonep
-  fixed_router: false
+  fixed_router: true
 
 model:
   num_hidden_layers: 4
@@ -10,7 +10,7 @@ model:
 
 data:
   text_column: text
-  max_seq_length: 1024
+  max_seq_length: 4096
   micro_batch_size: 1
   repeat: true
 
